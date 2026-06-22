@@ -178,9 +178,9 @@ class EfficientCrossViewAttn(nn.Module):
         nn.init.zeros_(self.proj.weight)
         nn.init.zeros_(self.proj.bias)
 
-    def forward(self, x):
+    def forward(self, x, num_views=None):
         bv, c, h, w = x.shape
-        v = self.num_views
+        v = num_views if num_views is not None else self.num_views
         residual = x
         x = self.norm(x)
         qkv = self.qkv(x)
@@ -230,14 +230,14 @@ class LiteCostVolumeRefineNet(nn.Module):
         nn.init.zeros_(self.proj_out.weight)
         nn.init.zeros_(self.proj_out.bias)
 
-    def forward(self, x):
+    def forward(self, x, num_views=None):
         h = self.proj_in(x)
         # Encoder
         h0 = self.enc0(h)                                       # 64x64
         h1 = self.enc1(self.down0(h0))                          # 32x32
         # Bottleneck
         h = self.mid(self.down1(h1))                             # 16x16
-        h = self.cross_view(h)
+        h = self.cross_view(h, num_views=num_views)
         # Decoder with skip connections
         h = self.dec1(torch.cat([self.up1(h), h1], dim=1))      # 32x32
         h = self.dec0(torch.cat([self.up0(h), h0], dim=1))      # 64x64
@@ -494,7 +494,7 @@ class DepthPredictorMultiView(nn.Module):
         # refine cost volume and get depths
         features_mono_tmp = F.interpolate(features_mono, (64, 64), mode="bilinear", align_corners=True)
         raw_correlation_in = torch.cat((raw_correlation_in, features_mv, features_mono_tmp), dim=1)
-        raw_correlation = self.corr_refine_net(raw_correlation_in)
+        raw_correlation = self.corr_refine_net(raw_correlation_in, num_views=v)
         raw_correlation = raw_correlation + self.regressor_residual(raw_correlation_in)
         pdf = F.softmax(self.depth_head_lowres(raw_correlation), dim=1)
         disps_metric = (disp_candi_curr * pdf).sum(dim=1, keepdim=True) 
@@ -517,7 +517,7 @@ class DepthPredictorMultiView(nn.Module):
         refine_input = torch.cat((features_mv_in_fullres, features_mono_in_fullres, images_reorder, \
                 disps_metric_fullres, disps_rel_fullres, pdf_max), 
                     dim=1)
-        refine_out = self.refine_unet(refine_input)
+        refine_out = self.refine_unet(refine_input, num_views=v)
 
         if self.enable_voxel_heads:
             latent_world_features = torch.cat(

@@ -1,0 +1,42 @@
+{
+  " files.watcherExclude\: {
+ \**/.git/objects/**\: true,
+ \**/.git/subtree-cache/**\: true,
+ \**/checkpoints/**\: true,
+ \**/outputs/**\: true,
+ \**/pretrained_weights/**\: true,
+ \**/lightning_logs/**\: true,
+ \**/artifacts/**\: true,
+ \**/__pycache__/**\: true
+ },
+ \search.exclude\: {
+ \**/checkpoints\: true,
+ \**/outputs\: true,
+ \**/pretrained_weights\: true,
+ \**/lightning_logs\: true,
+ \**/artifacts\: true,
+ \**/__pycache__\: true
+ },
+ \files.exclude\: {
+ \**/checkpoints\: true,
+ \**/outputs\: true,
+ \**/pretrained_weights\: true,
+ \**/lightning_logs\: true,
+ \**/artifacts\: true
+ },
+ \search.followSymlinks\: false,
+ \git.autorefresh\: false,
+ \git.untrackedChanges\: \hidden\,
+ \terminal.integrated.enablePersistentSessions\: false,
+ \python.analysis.exclude\: [
+ \**/checkpoints/**\,
+ \**/outputs/**\,
+ \**/pretrained_weights/**\,
+ \**/lightning_logs/**\,
+ \**/artifacts/**\
+ ],
+ \python.analysis.indexing\: false,
+ \python.analysis.diagnosticMode\: \openFilesOnly\,
+ \python.analysis.autoSearchPaths\: false,
+ \python.analysis.useLibraryCodeForTypes\: false
+}

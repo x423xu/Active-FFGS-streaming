@@ -205,7 +205,7 @@ class CostHead(nn.Module):
                     nn.Sequential(
                         nn.Linear(2 * in_channels, in_channels),
                         nn.GELU()))
-        
+        # scratch branch
         self.scratch = _make_scratch(
             out_channels,
             features,

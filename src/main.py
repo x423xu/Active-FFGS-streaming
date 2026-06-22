@@ -55,23 +55,36 @@ def train(cfg_dict: DictConfig):
         eval_cfg_dict = copy.deepcopy(cfg_dict)
         dataset_dir = str(cfg_dict["dataset"]["roots"]).lower()
         if "re10k" in dataset_dir:
-            eval_path = "assets/evaluation_index_re10k.json"
+            # Use world eval index when in world mode
+            if cfg_dict["train"].get("world_mode", False):
+                eval_path = "/data2/xxy/code/depthsplat/assets/re10k_8v_indicies_expansion.json"
+            else:
+                eval_path = "assets/evaluation_index_re10k.json"
         elif "dl3dv" in dataset_dir:
             if cfg_dict["dataset"]["view_sampler"]["num_context_views"] == 6:
                 eval_path = "assets/dl3dv_start_0_distance_50_ctx_6v_video_0_50.json"
             elif cfg_dict["dataset"]["view_sampler"]["num_context_views"] == 4:
                 eval_path = "/data2/xxy/code/depthsplat/assets/dl3dv_start_0_distance_50_ctx_4v_video_0_50.json"
             elif cfg_dict["dataset"]["view_sampler"]["num_context_views"] == 2:
-                # eval_path = "assets/dl3dv_start_0_distance_10_ctx_2v_tgt_4v.json"
                 eval_path = "assets/dl3dv_start_0_distance_50_ctx_2v_video_0_50.json"
             else:
                 raise ValueError("unsupported number of views for dl3dv")
         else:
             raise Exception("Fail to load eval index path")
+
+        # For world mode, the num_context_views in eval should be 8
+        if cfg_dict["train"].get("world_mode", False):
+            eval_num_context = 8
+        else:
+            eval_num_context = cfg_dict["dataset"]["view_sampler"].get(
+                "num_context_views",
+                cfg_dict["dataset"]["view_sampler"].get("max_context_views", 2),
+            )
+
         eval_cfg_dict["dataset"]["view_sampler"] = {
             "name": "evaluation",
             "index_path": eval_path,
-            "num_context_views": cfg_dict["dataset"]["view_sampler"]["num_context_views"],
+            "num_context_views": eval_num_context,
         }
         eval_cfg = load_typed_root_config(eval_cfg_dict)
     else:

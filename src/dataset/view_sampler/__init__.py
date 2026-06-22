@@ -9,6 +9,7 @@ from .view_sampler_bounded import ViewSamplerBounded, ViewSamplerBoundedCfg
 from .view_sampler_evaluation import ViewSamplerEvaluation, ViewSamplerEvaluationCfg
 from .view_sampler_bounded_v2 import ViewSamplerBoundedV2, ViewSamplerBoundedV2Cfg
 from .view_sampler_unbounded import ViewSamplerUnbounded, ViewSamplerUnboundedCfg
+from .view_sampler_world import ViewSamplerWorld, ViewSamplerWorldCfg
 
 
 VIEW_SAMPLERS: dict[str, ViewSampler[Any]] = {
@@ -18,6 +19,7 @@ VIEW_SAMPLERS: dict[str, ViewSampler[Any]] = {
     "evaluation": ViewSamplerEvaluation,
     "boundedv2": ViewSamplerBoundedV2,
     "unbounded": ViewSamplerUnbounded,
+    "world": ViewSamplerWorld,
 }
 
 ViewSamplerCfg = (
@@ -27,6 +29,7 @@ ViewSamplerCfg = (
     | ViewSamplerAllCfg
     | ViewSamplerBoundedV2Cfg
     | ViewSamplerUnboundedCfg
+    | ViewSamplerWorldCfg
 )
 
 

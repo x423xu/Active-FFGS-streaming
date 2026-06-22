@@ -45,11 +45,14 @@ use_plucker_embedding: true
 voxel_feature_dim: 32
 gaussians_per_cell: 4
 down_strides: [2, 2]
-cell_scale: 1.0
+cell_scale: 0.75
 cube_merge_type: mean
 voxelization_downsample_factor: 2
-voxel_max_points_per_batch: 65536
 voxel_conf_threshold: 0.05
+expanded_voxel_topk: 50000
+expanded_voxel_bounds_filter: false
+world_cell_scale_3views: 1.0
+world_cell_scale_4views: 0.75
 profile_voxelization: false
 voxel_compute_2d_branch: false
 voxel_low_vram_arch: false

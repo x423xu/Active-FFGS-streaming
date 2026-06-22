@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Protocol, runtime_checkable
+import json
 
 import moviepy.editor as mpy
 import torch
@@ -12,7 +13,6 @@ from pytorch_lightning.loggers.wandb import WandbLogger
 from pytorch_lightning.utilities import rank_zero_only
 from torch import Tensor, nn, optim
 import numpy as np
-import json
 import os
 import time
 from tqdm import tqdm
@@ -103,6 +103,11 @@ class TrainCfg:
     train_ignore_large_loss: float
     no_log_projections: bool
     video_viz_interval_steps: int
+    # World understanding settings
+    world_mode: bool
+    world_ranking_lambda: float
+    world_ranking_margin: float
+    world_num_base_views: int
 
 
 @runtime_checkable
@@ -315,12 +320,13 @@ class ModelWrapper(LightningModule):
         batch: BatchedExample = self.data_shim(batch)
         _, _, _, h, w = batch["target"]["image"].shape
 
-        # Run the model.
-        # with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16):
-        # with torch.autocast(device_type=self.device.type, enabled=False):
+        # World understanding mode: dual rendering (base views vs all views)
+        if self.train_cfg.world_mode:
+            return self._forward_world(batch, batch_idx, h, w)
 
+        # Run the model.
         gaussians = self.encoder(
-            batch["context"], self.global_step, False, scene_names=batch["scene"], random_scale=self.train_controller_cfg.random_scale
+            batch["context"], self.global_step, False, scene_names=batch["scene"], random_scale=self.train_controller_cfg.random_scale, return_depth=False
         )       
 
         if isinstance(gaussians, dict):
@@ -538,7 +544,206 @@ class ModelWrapper(LightningModule):
         if self.global_step == 5 and self.global_rank == 0:
             os.system("nvidia-smi")
         return total_loss
-    
+
+    def _forward_world(self, batch, batch_idx, h, w):
+        """World understanding training: dual rendering with ranking loss."""
+        num_base = self.train_cfg.world_num_base_views
+        num_ctx = batch["context"]["image"].shape[1]
+
+        # When N <= num_base_views, no expanded views available — fall back to single forward
+        if num_ctx <= num_base:
+            gaussians = self.encoder(
+                batch["context"], self.global_step, False,
+                scene_names=batch["scene"],
+                random_scale=self.train_controller_cfg.random_scale,
+                return_depth=False,
+            )
+            gaussians_for_render = gaussians["gaussians"] if isinstance(gaussians, dict) else gaussians
+            output = self.decoder.forward(
+                gaussians_for_render,
+                batch["target"]["extrinsics"],
+                batch["target"]["intrinsics"],
+                batch["target"]["near"],
+                batch["target"]["far"],
+                (h, w),
+                depth_mode=self.train_cfg.depth_mode,
+                vggt_meta=self.vggt_meta,
+            )
+            target_gt = batch["target"]["image"]
+            psnr = compute_psnr(
+                rearrange(target_gt, "b v c h w -> (b v) c h w"),
+                rearrange(output.color, "b v c h w -> (b v) c h w"),
+            ).mean()
+            self.log("train/psnr_base", psnr, prog_bar=True, rank_zero_only=False, on_step=True, sync_dist=False)
+            self.log("train/psnr_all", psnr, prog_bar=True, rank_zero_only=False, on_step=True, sync_dist=False)
+
+            valid_depth_mask = None
+            total_loss = 0
+            for loss_fn in self.losses:
+                if loss_fn.name == "mse":
+                    l = loss_fn.forward(output, batch, gaussians_for_render, self.global_step,
+                        l1_loss=self.train_cfg.l1_loss,
+                        clamp_large_error=self.train_cfg.train_ignore_large_loss,
+                        valid_depth_mask=valid_depth_mask)
+                else:
+                    l = loss_fn.forward(output, batch, gaussians_for_render, self.global_step,
+                        valid_depth_mask=valid_depth_mask)
+                total_loss = total_loss + l
+            self.log("loss/base", total_loss, prog_bar=True, rank_zero_only=False, on_step=True, sync_dist=False)
+            self.log("loss/all", total_loss, prog_bar=True, rank_zero_only=False, on_step=True, sync_dist=False)
+            self.log("loss/ranking", torch.tensor(0.0, device=total_loss.device), prog_bar=True, rank_zero_only=False, on_step=True, sync_dist=False)
+            self.log("loss/total", total_loss, prog_bar=True, rank_zero_only=False, on_step=True, sync_dist=False)
+            self.log("info/num_context_views", num_ctx, rank_zero_only=False, on_step=True, sync_dist=False)
+            if self.step_tracker is not None:
+                self.step_tracker.set_step(self.global_step)
+            return total_loss
+
+        # Single encoder forward producing both base and all Gaussians
+        world_out = self.encoder.world_forward(
+            batch["context"],
+            self.global_step,
+            deterministic=False,
+            scene_names=batch["scene"],
+            random_scale=self.train_controller_cfg.random_scale,
+            num_base_views=num_base,
+            return_depth=False,
+        )
+        gaussians_base = world_out["gaussians_base"]
+        gaussians_all = world_out["gaussians_all"]
+        num_base_voxels = world_out.get("num_base_voxels")
+        num_dirty_voxels = world_out.get("num_dirty_voxels")
+        world_cell_scale = world_out.get("world_cell_scale")
+
+        # Decode base Gaussians → target views
+        output_base = self.decoder.forward(
+            gaussians_base,
+            batch["target"]["extrinsics"],
+            batch["target"]["intrinsics"],
+            batch["target"]["near"],
+            batch["target"]["far"],
+            (h, w),
+            depth_mode=self.train_cfg.depth_mode,
+            vggt_meta=self.vggt_meta,
+        )
+
+        # Decode all Gaussians → target views
+        output_all = self.decoder.forward(
+            gaussians_all,
+            batch["target"]["extrinsics"],
+            batch["target"]["intrinsics"],
+            batch["target"]["near"],
+            batch["target"]["far"],
+            (h, w),
+            depth_mode=self.train_cfg.depth_mode,
+            vggt_meta=self.vggt_meta,
+        )
+
+        target_gt = batch["target"]["image"]
+
+        # Compute PSNR for monitoring
+        psnr_base = compute_psnr(
+            rearrange(target_gt, "b v c h w -> (b v) c h w"),
+            rearrange(output_base.color, "b v c h w -> (b v) c h w"),
+        )
+        psnr_all = compute_psnr(
+            rearrange(target_gt, "b v c h w -> (b v) c h w"),
+            rearrange(output_all.color, "b v c h w -> (b v) c h w"),
+        )
+        self.log("train/psnr_base", psnr_base.mean(), prog_bar=True, rank_zero_only=False, on_step=True, sync_dist=False)
+        self.log("train/psnr_all", psnr_all.mean(), prog_bar=True, rank_zero_only=False, on_step=True, sync_dist=False)
+
+        # Compute MSE losses
+        valid_depth_mask = None
+
+        # L1: MSE of base views
+        loss_base = 0
+        for loss_fn in self.losses:
+            if loss_fn.name == "mse":
+                l = loss_fn.forward(
+                    output_base, batch, gaussians_base, self.global_step,
+                    l1_loss=self.train_cfg.l1_loss,
+                    clamp_large_error=self.train_cfg.train_ignore_large_loss,
+                    valid_depth_mask=valid_depth_mask,
+                )
+            else:
+                l = loss_fn.forward(
+                    output_base, batch, gaussians_base, self.global_step,
+                    valid_depth_mask=valid_depth_mask,
+                )
+            loss_base = loss_base + l
+
+        # L2: MSE of all views
+        loss_all = 0
+        for loss_fn in self.losses:
+            if loss_fn.name == "mse":
+                l = loss_fn.forward(
+                    output_all, batch, gaussians_all, self.global_step,
+                    l1_loss=self.train_cfg.l1_loss,
+                    clamp_large_error=self.train_cfg.train_ignore_large_loss,
+                    valid_depth_mask=valid_depth_mask,
+                )
+            else:
+                l = loss_fn.forward(
+                    output_all, batch, gaussians_all, self.global_step,
+                    valid_depth_mask=valid_depth_mask,
+                )
+            loss_all = loss_all + l
+
+        # L3: Ranking loss = lambda * max(delta, l2 - l1)
+        # Encourages loss_all < loss_base (more views should be better)
+        ranking_loss =  torch.clamp(
+            loss_all - loss_base + self.train_cfg.world_ranking_margin,
+            min=0.0,
+        )
+
+        total_loss = loss_base + loss_all + self.train_cfg.world_ranking_lambda * ranking_loss
+
+        # Log all losses
+        self.log("loss/base", loss_base, prog_bar=True, rank_zero_only=False, on_step=True, sync_dist=False)
+        self.log("loss/all", loss_all, prog_bar=True, rank_zero_only=False, on_step=True, sync_dist=False)
+        self.log("loss/ranking", ranking_loss, prog_bar=True, rank_zero_only=False, on_step=True, sync_dist=False)
+        self.log("loss/total", total_loss, prog_bar=True, rank_zero_only=False, on_step=True, sync_dist=False)
+        if num_base_voxels is not None:
+            self.log("info/num_base_voxels", num_base_voxels, rank_zero_only=False, on_step=True, sync_dist=False)
+        if num_dirty_voxels is not None:
+            self.log("info/num_dirty_voxels", num_dirty_voxels, rank_zero_only=False, on_step=True, sync_dist=False)
+        if world_cell_scale is not None:
+            self.log("info/world_cell_scale", world_cell_scale, rank_zero_only=False, on_step=True, sync_dist=False)
+
+        if (
+            self.global_rank == 0
+            and self.global_step % self.train_cfg.print_log_every_n_steps == 0
+        ):
+            base_voxel_text = ""
+            if num_base_voxels is not None and num_dirty_voxels is not None:
+                base_voxel_text = (
+                    f"; base_voxels = {num_base_voxels.detach().item():.0f}"
+                    f"; dirty_voxels = {num_dirty_voxels.detach().item():.0f}"
+                )
+            scale_text = ""
+            if world_cell_scale is not None:
+                scale_text = f"; cell_scale = {world_cell_scale.detach().item():.2f}"
+            print(
+                f"train step {self.global_step}; "
+                f"scene = {[x[:20] for x in batch['scene']]}; "
+                f"context = {batch['context']['index'].tolist()}; "
+                f"loss_base = {loss_base:.6f}; loss_all = {loss_all:.6f}; "
+                f"ranking = {ranking_loss:.6f}; total = {total_loss:.6f}"
+                f"{base_voxel_text}{scale_text}"
+            )
+
+        self.log("info/near", batch["context"]["near"].detach().cpu().numpy().mean())
+        self.log("info/far", batch["context"]["far"].detach().cpu().numpy().mean())
+        self.log("info/global_step", self.global_step, rank_zero_only=False, on_step=True, sync_dist=False)
+        self.log("info/num_context_views", batch["context"]["image"].shape[1], rank_zero_only=False, on_step=True, sync_dist=False)
+
+        if self.step_tracker is not None:
+            self.step_tracker.set_step(self.global_step)
+
+        if self.global_step == 5 and self.global_rank == 0:
+            os.system("nvidia-smi")
+        return total_loss
+
     def _chunk(self, context):
         chunk_num = self.chunk_num
         b, v, _, h, w = context["image"].shape
@@ -1055,16 +1260,6 @@ class ModelWrapper(LightningModule):
                 (h, w),
                 vggt_meta = self.vggt_meta,
             )
-            # output_softmax = self.decoder.forward(
-            #     gaussians_softmax,
-            #     batch["context"]["extrinsics"],
-            #     batch["context"]["intrinsics"],
-            #     batch["context"]["near"],
-            #     batch["context"]["far"],
-            #     (h, w),
-            #     vggt_meta = self.vggt_meta,
-            #     scale_invariant = True
-            # )
             rgb_softmax = output_softmax.color[0]
 
             # Compute validation metrics.
@@ -1076,6 +1271,10 @@ class ModelWrapper(LightningModule):
                 self.log(f"val/lpips_{tag}", lpips)
                 ssim = compute_ssim(rgb_gt, rgb).mean()
                 self.log(f"val/ssim_{tag}", ssim)
+
+            # World mode: also render with base views and compute 4-group PSNR
+            if self.train_cfg.world_mode and batch["context"]["image"].shape[1] > self.train_cfg.world_num_base_views:
+                self._log_world_val_metrics(batch, h, w, "val")
 
         # viz depth
         if pred_depths is not None:
@@ -1176,13 +1375,13 @@ class ModelWrapper(LightningModule):
                 print(f"Saving Gaussian cube at step {self.global_step}...")
                 scene = batch["scene"][0]
                 save_path = Path(get_cfg()['output_dir']) / 'gaussians_cube' / (scene + f'_{self.global_step}' + '.ply')
-                save_gaussian_cube_ply(gaussians_softmax, visualization_dump, batch, save_path)
+                # save_gaussian_cube_ply(gaussians_softmax, visualization_dump, batch, save_path)
                 visualization_dump = None
             elif 'visualization_dump' in locals():
                 print(f"Saving Gaussian splats at step {self.global_step}...")
                 scene = batch["scene"][0]
                 save_path = Path(get_cfg()['output_dir']) / 'gaussians' / (scene + f'_{self.global_step}' + '.ply')
-                save_gaussian_ply(gaussians_softmax, visualization_dump, batch, save_path)
+                # save_gaussian_ply(gaussians_softmax, visualization_dump, batch, save_path)
                 visualization_dump = None
             if not self.trainer.sanity_checking:
                 self._first_eval_visual_logged = True
@@ -1332,6 +1531,52 @@ class ModelWrapper(LightningModule):
                         compute_ssim(rgb_gt, rgb).mean().item()
                     )
 
+                # World mode: compute group PSNR and base/all metrics
+                if self.train_cfg.world_mode and batch["context"]["image"].shape[1] > self.train_cfg.world_num_base_views:
+                    num_base = self.train_cfg.world_num_base_views
+                    num_targets = rgb_gt.shape[0]
+
+                    world_out = self.encoder.world_forward(
+                        batch["context"],
+                        self.global_step,
+                        deterministic=False,
+                        num_base_views=num_base,
+                    )
+
+                    output_base = self.decoder.forward(
+                        world_out["gaussians_base"],
+                        batch["target"]["extrinsics"],
+                        batch["target"]["intrinsics"],
+                        batch["target"]["near"],
+                        batch["target"]["far"],
+                        (h, w),
+                        vggt_meta=self.vggt_meta,
+                    )
+                    output_all_world = self.decoder.forward(
+                        world_out["gaussians_all"],
+                        batch["target"]["extrinsics"],
+                        batch["target"]["intrinsics"],
+                        batch["target"]["near"],
+                        batch["target"]["far"],
+                        (h, w),
+                        vggt_meta=self.vggt_meta,
+                    )
+
+                    for setting, output_w in [("base", output_base), ("all", output_all_world)]:
+                        key_psnr = f"psnr_{setting}"
+                        if key_psnr not in scores_dict:
+                            scores_dict[key_psnr] = {"probabilistic": []}
+                        scores_dict[key_psnr]["probabilistic"].append(
+                            compute_psnr(rgb_gt, output_w.color[0]).mean().item()
+                        )
+                        # 4-group PSNR
+                        for g_key, g_val in self._compute_group_psnr(
+                            rgb_gt, output_w.color[0], num_targets, prefix=f"{setting}_"
+                        ).items():
+                            if g_key not in scores_dict:
+                                scores_dict[g_key] = {"probabilistic": []}
+                            scores_dict[g_key]["probabilistic"].append(g_val.item())
+
         # summarise scores and log to logger
         for score_tag, methods in scores_dict.items():
             for method_tag, cur_scores in methods.items():
@@ -1348,6 +1593,87 @@ class ModelWrapper(LightningModule):
         overall_eval_time = time.time() - start_t
         print(f"Eval total time cost: {overall_eval_time:.3f}s")
         self.log("test/runtime_all", overall_eval_time)
+
+    def _compute_group_psnr(self, rgb_gt, rgb_pred, num_targets, prefix=""):
+        """Compute PSNR for 4 groups of target views.
+        
+        Given num_targets target views, split into 4 groups:
+          Group 1: targets[0:3]   (first 3)
+          Group 2: targets[3:6]   (3rd to 6th)
+          Group 3: targets[6:9]   (6th to 9th)
+          Group 4: targets[9:12]  (last 3)
+        """
+        group_psnrs = {}
+        group_ranges = [(0, 3), (3, 6), (6, 9), (9, 12)]
+
+        for g_idx, (start, end) in enumerate(group_ranges):
+            end = min(end, num_targets)
+            if start >= num_targets:
+                break
+            group_gt = rgb_gt[start:end]
+            group_pred = rgb_pred[start:end]
+            psnr = compute_psnr(group_gt, group_pred).mean()
+            group_psnrs[f"{prefix}psnr_group_{g_idx + 1}"] = psnr
+        return group_psnrs
+
+    def _log_world_val_metrics(self, batch, h, w, log_prefix="val"):
+        """Log world mode validation metrics: base vs all views, 4-group PSNR."""
+        num_base = self.train_cfg.world_num_base_views
+        num_ctx = batch["context"]["image"].shape[1]
+
+        if num_ctx <= num_base:
+            return
+
+        # Use world_forward for dual rendering
+        world_out = self.encoder.world_forward(
+            batch["context"],
+            self.global_step,
+            deterministic=False,
+            num_base_views=num_base,
+        )
+
+        # Render base
+        output_base = self.decoder.forward(
+            world_out["gaussians_base"],
+            batch["target"]["extrinsics"],
+            batch["target"]["intrinsics"],
+            batch["target"]["near"],
+            batch["target"]["far"],
+            (h, w),
+            vggt_meta=self.vggt_meta,
+        )
+
+        # Render all
+        output_all = self.decoder.forward(
+            world_out["gaussians_all"],
+            batch["target"]["extrinsics"],
+            batch["target"]["intrinsics"],
+            batch["target"]["near"],
+            batch["target"]["far"],
+            (h, w),
+            vggt_meta=self.vggt_meta,
+        )
+
+        rgb_gt = batch["target"]["image"][0]
+        num_targets = rgb_gt.shape[0]
+
+        # Overall PSNR
+        psnr_base = compute_psnr(rgb_gt, output_base.color[0]).mean()
+        psnr_all = compute_psnr(rgb_gt, output_all.color[0]).mean()
+        self.log(f"{log_prefix}/psnr_base", psnr_base)
+        self.log(f"{log_prefix}/psnr_all", psnr_all)
+
+        # 4-group PSNR for base views
+        for key, val in self._compute_group_psnr(
+            rgb_gt, output_base.color[0], num_targets, prefix="base_"
+        ).items():
+            self.log(f"{log_prefix}/{key}", val)
+
+        # 4-group PSNR for all views
+        for key, val in self._compute_group_psnr(
+            rgb_gt, output_all.color[0], num_targets, prefix="all_"
+        ).items():
+            self.log(f"{log_prefix}/{key}", val)
 
     @rank_zero_only
     def render_video_wobble(self, batch: BatchedExample, vggt_meta=False) -> None:

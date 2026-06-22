@@ -69,6 +69,11 @@ train:
   train_ignore_large_loss: 0.
   no_log_projections: false
   video_viz_interval_steps: 5000
+  # World understanding settings
+  world_mode: false
+  world_ranking_lambda: 1.0
+  world_ranking_margin: -0.001
+  world_num_base_views: 2
 
 test:
   output_path: outputs/test
@@ -93,6 +98,7 @@ trainer:
   val_check_interval: 0.5
   gradient_clip_val: 0.5
   num_sanity_val_steps: 2
+  num_nodes: 1
 
 output_dir: outputs/tmp
 

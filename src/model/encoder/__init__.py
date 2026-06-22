@@ -33,6 +33,8 @@ def get_encoder(cfg: EncoderCfg,
         encoder = encoder(cfg, gs_cube, vggt_meta)
     if cfg.name in ["efficient_encoder", "mono_model"]:
         encoder = encoder(cfg, depth_distillation,train_controller_cfg)
-    if visualizer is not None:
+    if visualizer is not None and hasattr(cfg, "visualizer"):
         visualizer = visualizer(cfg.visualizer, encoder)
+    else:
+        visualizer = None
     return encoder, visualizer

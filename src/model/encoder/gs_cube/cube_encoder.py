@@ -181,18 +181,19 @@ class GSCubeEncoder(Swin3DUNet):
 
         return sp, coords_sp
 
-    # def forward(self, sp, coords_sp):
-        
-    #     sp_stack, coords_sp_stack = self.encode(sp, coords_sp)
-    #     sp_f, output = self.decode(sp_stack, coords_sp_stack)
-        
-    #     return sp_f, output
-    def forward(self, imgs, 
-                depth, feats, 
-                extrinsics=None, 
+    def forward_from_voxelized(self, gs_cube_input):
+        sp_stack, coords_sp_stack, nog_min = self.encode(gs_cube_input.sp, gs_cube_input.coords_sp)
+        sp, coords_sp = self.decode(sp_stack, coords_sp_stack)
+        spf = self.gs_cube_head(sp.F)
+        sp = assign_feats(sp, spf)
+        return sp, coords_sp, nog_min
+
+    def build_voxel_inputs(self,
+                imgs,
+                depth,
+                feats,
+                extrinsics=None,
                 intrinsics=None,
-                depth_min=0.5,
-                depth_max=100.0,
                 num_depth=128,
                 return_perview=False,
                 vggt_meta=False,
@@ -200,13 +201,11 @@ class GSCubeEncoder(Swin3DUNet):
                 random_scale=False,
                 return_selected_ind=False,
                 max_points_per_batch=-1,
-                conf_threshold=0.0):
-        '''
-        imgs: context images, shape: BxVxCxHxW, range: [0, 1]
-        depth: depth map, shape: BxVxHxW
-        feats: additional features, shape: BxVxLxHxW
-        '''
-        # s1: get world coordinates from depth
+                conf_threshold=0.0,
+                xyz_min_override=None,
+                xyz_max_override=None,
+                apply_bounds_filter=True,
+                cell_scale_override=None):
         b,v,_,h,w = imgs.shape
         device = imgs.device
         feats_flat = rearrange(feats, "b v l h w -> b (v h w) l")
@@ -226,24 +225,83 @@ class GSCubeEncoder(Swin3DUNet):
             xy_ray = self._get_image_grid(h, w, device)
             xy_ray = torch.broadcast_to(xy_ray, (b, v, h, w, 2))
             origins, directions = get_world_rays(
-                rearrange(xy_ray,"b v h w xy->(b v) (h w) xy"), 
-                rearrange(extrinsics,"b v i j->(b v) () i j"), 
+                rearrange(xy_ray,"b v h w xy->(b v) (h w) xy"),
+                rearrange(extrinsics,"b v i j->(b v) () i j"),
                 rearrange(intrinsics,"b v i j->(b v) () i j"))
             depth = rearrange(depth, "b v h w->(b v) (h w)")
-            xyz_world = origins + directions * depth[..., None] # bv, hw, 3
+            xyz_world = origins + directions * depth[..., None]
         self._ensure_finite(xyz_world, "xyzworld, depth: NaN or Inf detected in forward output")
-        # s2: voxelization, each cell contains at most one point
-        # print(xyz_world.shape, feats.shape)
-        gs_cube_input, gs_cube_input_perview = self.voxelize(xyz_world, 
-                      feats_flat,
-                      imgs_flat,
-                      num_depth, b=b, v=v, h=h, w=w, 
-                      conf=conf_flat,
-                      return_perview=return_perview,
-                      random_scale=random_scale,
-                      return_selected_ind=return_selected_ind,
-                      max_points_per_batch=max_points_per_batch,
-                      conf_threshold=conf_threshold)
+
+        return self.voxelize(
+            xyz_world,
+            feats_flat,
+            imgs_flat,
+            num_depth,
+            b=b,
+            v=v,
+            h=h,
+            w=w,
+            conf=conf_flat,
+            return_perview=return_perview,
+            random_scale=random_scale,
+            return_selected_ind=return_selected_ind,
+            max_points_per_batch=max_points_per_batch,
+            conf_threshold=conf_threshold,
+            xyz_min_override=xyz_min_override,
+            xyz_max_override=xyz_max_override,
+            apply_bounds_filter=apply_bounds_filter,
+            cell_scale_override=cell_scale_override,
+        )
+
+    # def forward(self, sp, coords_sp):
+        
+    #     sp_stack, coords_sp_stack = self.encode(sp, coords_sp)
+    #     sp_f, output = self.decode(sp_stack, coords_sp_stack)
+        
+    #     return sp_f, output
+    def forward(self, imgs, 
+                depth, feats, 
+                extrinsics=None, 
+                intrinsics=None,
+                depth_min=0.5,
+                depth_max=100.0,
+                num_depth=128,
+                return_perview=False,
+                vggt_meta=False,
+                conf=None,
+                random_scale=False,
+                return_selected_ind=False,
+                max_points_per_batch=-1,
+                conf_threshold=0.0,
+                xyz_min_override=None,
+                xyz_max_override=None,
+                apply_bounds_filter=True,
+                cell_scale_override=None):
+        '''
+        imgs: context images, shape: BxVxCxHxW, range: [0, 1]
+        depth: depth map, shape: BxVxHxW
+        feats: additional features, shape: BxVxLxHxW
+        '''
+        b,v,_,_,_ = imgs.shape
+        gs_cube_input, gs_cube_input_perview = self.build_voxel_inputs(
+            imgs,
+            depth,
+            feats,
+            extrinsics=extrinsics,
+            intrinsics=intrinsics,
+            num_depth=num_depth,
+            return_perview=return_perview,
+            vggt_meta=vggt_meta,
+            conf=conf,
+            random_scale=random_scale,
+            return_selected_ind=return_selected_ind,
+            max_points_per_batch=max_points_per_batch,
+            conf_threshold=conf_threshold,
+            xyz_min_override=xyz_min_override,
+            xyz_max_override=xyz_max_override,
+            apply_bounds_filter=apply_bounds_filter,
+            cell_scale_override=cell_scale_override,
+        )
         # gs_cube_input, gs_cube_input_perview = self.extensible_voxelization(xyz_world, 
         #               rearrange(feats,"b v l h w -> b (v h w) l"), 
         #               rearrange(imgs,"b v c h w -> b (v h w) c"), 
@@ -257,11 +315,7 @@ class GSCubeEncoder(Swin3DUNet):
         # torch.save(sparse_features, "visualize/sp_features.pth")
         # torch.save(gs_cube_input.sp.C,"visualize/sp_coordinates.pth")
 
-        sp_stack, coords_sp_stack, nog_min = self.encode(gs_cube_input.sp, gs_cube_input.coords_sp)
-        # s4: decode
-        sp, coords_sp = self.decode(sp_stack, coords_sp_stack)
-        spf = self.gs_cube_head(sp.F)  # [N, KxC]
-        sp = assign_feats(sp, spf)
+        sp, coords_sp, nog_min = self.forward_from_voxelized(gs_cube_input)
         nog_pb_tensor = torch.bincount(sp.C[:, 0].long(), minlength=b) * self.gpc
         nog_pb = [int(x) for x in nog_pb_tensor.tolist()]
         # nog_pv = self.gpc*sp.C.shape[0]//(b * v)
@@ -280,7 +334,7 @@ class GSCubeEncoder(Swin3DUNet):
     feats: NxL
     imgs: Nx3
     '''
-    def voxelize(self, xyz_world, feats, imgs, num_depth, b=None, v=None, h=None, w=None, conf=None, return_perview=False, random_scale=False, return_selected_ind=False, max_points_per_batch=-1, conf_threshold=0.0):
+    def voxelize(self, xyz_world, feats, imgs, num_depth, b=None, v=None, h=None, w=None, conf=None, return_perview=False, random_scale=False, return_selected_ind=False, max_points_per_batch=-1, conf_threshold=0.0, xyz_min_override=None, xyz_max_override=None, apply_bounds_filter=True, cell_scale_override=None):
         '''
         some notes about intermidiate variables:
         xyz_world: world coordinates, shape: (b, v*h*w, 3), range: physical distances
@@ -297,18 +351,25 @@ class GSCubeEncoder(Swin3DUNet):
         device = xyz_world.device
         '''get grid_coords per batch'''
         xyz_world = rearrange(xyz_world, "(b v) (h w) xyz -> b (v h w) xyz", b=b, v=v, h=h, w=w)
-        xyz_min = xyz_world.min(dim=1, keepdim=True)[0]
-        xyz_max = xyz_world.max(dim=1, keepdim=True)[0]
+        if xyz_min_override is not None and xyz_max_override is not None:
+            xyz_min = xyz_min_override
+            xyz_max = xyz_max_override
+        else:
+            xyz_min = xyz_world.min(dim=1, keepdim=True)[0]
+            xyz_max = xyz_world.max(dim=1, keepdim=True)[0]
         self._ensure_finite(xyz_min, "xyz_min: NaN or Inf detected in voxelization")
         self._ensure_finite(xyz_max, "xyz_max: NaN or Inf detected in voxelization")
         self._ensure_range(xyz_min, xyz_max)
         xyz_normalized = (xyz_world - xyz_min) / (xyz_max - xyz_min)
+        if apply_bounds_filter:
+            inbounds_mask = (xyz_normalized >= 0.0) & (xyz_normalized <= 1.0)
+            inbounds_mask = inbounds_mask.all(dim=-1)
+        else:
+            inbounds_mask = torch.ones(xyz_normalized.shape[:2], dtype=torch.bool, device=device)
         # we should have hxwxnum_depth grid cells
         grid_shape = torch.tensor([h, w, num_depth], dtype=torch.float32, device=device)
-        # factor = torch.randint(1,self.cell_scale+1,size=()).item() if random_scale else self.cell_scale
-        # if not self.training and random_scale:
-        #     factor=4
-        grid_shape = grid_shape*self.cell_scale
+        effective_cell_scale = self.cell_scale if cell_scale_override is None else cell_scale_override
+        grid_shape = grid_shape*effective_cell_scale
         grid_shape = grid_shape.long()
         cell_sizes = (xyz_max - xyz_min) / grid_shape
         cell_sizes = cell_sizes.squeeze(1) 
@@ -331,9 +392,16 @@ class GSCubeEncoder(Swin3DUNet):
         # batch_view_ind = []
 
         
-        for batch_idx in range(xyz_world.shape[0]):  
-            if conf is not None and (max_points_per_batch > 0 or conf_threshold > 0.0):
-                conf_batch = conf[batch_idx, :, 0]
+        for batch_idx in range(xyz_world.shape[0]):
+            inbounds_b = inbounds_mask[batch_idx]
+            grid_coords_b = grid_coords[batch_idx][inbounds_b]
+            feats_b = feats[batch_idx][inbounds_b]
+            imgs_b = imgs[batch_idx][inbounds_b]
+            xyz_scaled_b = xyz_scaled[batch_idx][inbounds_b]
+            conf_b = conf[batch_idx][inbounds_b] if conf is not None else None
+
+            if conf_b is not None and (max_points_per_batch > 0 or conf_threshold > 0.0):
+                conf_batch = conf_b[:, 0]
                 if conf_threshold > 0.0:
                     candidate_ind = torch.where(conf_batch >= conf_threshold)[0]
                 else:
@@ -347,17 +415,17 @@ class GSCubeEncoder(Swin3DUNet):
                     top_rel = torch.topk(conf_batch[candidate_ind], k=max_points_per_batch, sorted=False).indices
                     candidate_ind = candidate_ind[top_rel]
 
-                grid_coords_batch = grid_coords[batch_idx, candidate_ind, :]
-                feats_batch = feats[batch_idx, candidate_ind, :]
-                imgs_batch = imgs[batch_idx, candidate_ind, :]
-                xyz_scaled_batch = xyz_scaled[batch_idx, candidate_ind, :]
-                conf_batch_full = conf[batch_idx, candidate_ind, :] if conf is not None else None
+                grid_coords_batch = grid_coords_b[candidate_ind, :]
+                feats_batch = feats_b[candidate_ind, :]
+                imgs_batch = imgs_b[candidate_ind, :]
+                xyz_scaled_batch = xyz_scaled_b[candidate_ind, :]
+                conf_batch_full = conf_b[candidate_ind, :] if conf_b is not None else None
             else:
-                grid_coords_batch = grid_coords[batch_idx, :, :]
-                feats_batch = feats[batch_idx, :, :]
-                imgs_batch = imgs[batch_idx, :, :]
-                xyz_scaled_batch = xyz_scaled[batch_idx, :, :]
-                conf_batch_full = conf[batch_idx, :, :] if conf is not None else None
+                grid_coords_batch = grid_coords_b
+                feats_batch = feats_b
+                imgs_batch = imgs_b
+                xyz_scaled_batch = xyz_scaled_b
+                conf_batch_full = conf_b
 
             '''randomly select one within each voxel'''
             # Ensure each cell has at most one point
@@ -402,8 +470,14 @@ class GSCubeEncoder(Swin3DUNet):
                     dim=0, 
                     dim_size=unique_coords.shape[0]
                 )
+                conf_add = scatter_add(
+                    conf_batch_full, 
+                    inverse_ind, 
+                    dim=0, 
+                    dim_size=unique_coords.shape[0]
+                )         
                 selected_ind = scatter_min(torch.arange(inverse_ind.shape[0], device=inverse_ind.device), inverse_ind)[1]
-                feats_unique = feats_unique / counts[:, None]
+                feats_unique = feats_unique / (conf_add + 1e-8)
                 unique_grid_coords = unique_coords
                 imgs_unique = imgs_batch[selected_ind, :]
                 positions = xyz_scaled_batch[selected_ind, :]

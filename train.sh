@@ -95,7 +95,6 @@ CUDA_VISIBLE_DEVICES=9 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True conda ru
     model.encoder.voxel_compute_2d_branch=false \
     model.encoder.voxelization_downsample_factor=1 \
     model.encoder.voxel_conf_threshold=0.0 \
-    model.encoder.voxel_max_points_per_batch=140000 \
     model.encoder.use_plucker_embedding=false \
     model.encoder.profile_voxelization=false \
     model.encoder.voxel_low_vram_arch=false \
@@ -119,7 +118,6 @@ CUDA_VISIBLE_DEVICES=8 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True conda ru
     model.encoder.use_plucker_embedding=true \
     model.encoder.voxel_train_depth_predictor=true \
     model.encoder.voxel_conf_threshold=0.0 \
-    model.encoder.voxel_max_points_per_batch=140000 \
     model.encoder.voxel_low_vram_arch=true \
     model.encoder.voxelization_downsample_factor=1 \
     model.encoder.profile_voxelization=false \
@@ -145,3 +143,37 @@ CUDA_VISIBLE_DEVICES=7 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True conda ru
     checkpointing.pretrained_model=pretrained_weights/epoch_9-step_300000.ckpt \
     checkpointing.no_strict_load=true
 
+# world understanding mono model
+CUDA_VISIBLE_DEVICES=6 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True conda run -p /data0/xxy/conda_envs/depthsplat --no-capture-output python -m src.main \
+  +experiment=re10k \
+  mode=train \
+  model/encoder=mono_model \
+  dataset/view_sampler=world \
+  dataset.roots=[/data0/xxy/data/re10k] \
+  wandb.mode=disabled \
+  dataset.image_shape=[256,256] \
+  train.world_mode=true \
+  train.world_ranking_lambda=1.0 \
+  train.world_ranking_margin=-0.001 \
+  train.world_num_base_views=2 \
+  dataset.view_sampler.min_context_views=3 \
+  dataset.view_sampler.max_context_views=4 \
+  model.encoder.enable_voxelization=true \
+  model.encoder.voxel_compute_2d_branch=false \
+  model.encoder.voxelization_downsample_factor=1 \
+  model.encoder.voxel_conf_threshold=0.0 \
+  model.encoder.use_plucker_embedding=false \
+  model.encoder.profile_voxelization=false \
+  model.encoder.voxel_low_vram_arch=true \
+  model.encoder.voxel_train_depth_predictor=true \
+  model.encoder.expanded_voxel_topk=50000 \
+  model.encoder.world_cell_scale_3views=1.0 \
+  model.encoder.world_cell_scale_4views=0.75 \
+  checkpointing.pretrained_model=pretrained_weights/epoch_9-step_300000.ckpt \
+  checkpointing.no_strict_load=true \
+  data_loader.train.batch_size=2 \
+  data_loader.train.num_workers=0 \
+  data_loader.train.persistent_workers=false \
+  trainer.max_steps=100000 \
+  trainer.num_sanity_val_steps=0 \
+  output_dir=checkpoints/world_mono_voxel_dynamic_scale_topk50k
